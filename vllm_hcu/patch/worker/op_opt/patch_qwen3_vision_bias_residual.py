@@ -42,6 +42,8 @@ def _supports(mlp, x):
         and mlp.act_fn.approximate == "none"
         and not mlp.act_fn._forward_hooks
         and not mlp.act_fn._forward_pre_hooks
+        # Reject before projecting, otherwise fallback would run FC1 twice.
+        and not mlp_patch._has_activation_or_fc2_override(mlp)
         and mlp_patch._supports_bias_projection(mlp, x)
         and mlp_patch._supports_padded_fc2(
             mlp,
@@ -81,7 +83,8 @@ def _forward_mlp_residual(mlp, x, residual, quanted_norm=None, input_norm=None):
         raw = vision_padded_linear(
             *quanted, mlp.linear_fc2.weight, mlp.linear_fc2.weight_scale, bias=None
         )
-        logger.info_once("HCU vision FC2 split padding selected")
+        if not torch.compiler.is_compiling():
+            logger.info_once("HCU vision FC2 split padding selected")
     else:
         quanted = gelu_quant_int8(projected, mlp.linear_fc1.bias)
         raw = mlp.linear_fc2.quant_method.apply(
@@ -89,7 +92,8 @@ def _forward_mlp_residual(mlp, x, residual, quanted_norm=None, input_norm=None):
         )
         del projected
     del quanted
-    logger.info_once("HCU vision MLP bias residual fusion selected from %s", __file__)
+    if not torch.compiler.is_compiling():
+        logger.info_once("HCU vision MLP bias residual fusion selected from %s", __file__)
     return vision_bias_residual(raw, mlp.linear_fc2.bias, residual)
 
 
@@ -123,6 +127,8 @@ def apply_to_module(module: ModuleType) -> bool:
         ),
     )
     enabled = os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL", "0") == "1"
+    if enabled:
+        mlp_patch._record_forwards(mlp_cls)
     attention_residual = os.environ.get("VLLM_HCU_VISION_ATTN_BIAS_RESIDUAL", "0") == "1"
     audit = os.environ.get("VLLM_HCU_VISION_BIAS_RESIDUAL_AUDIT", "0") == "1"
 
@@ -140,6 +146,12 @@ def apply_to_module(module: ModuleType) -> bool:
             not enabled
             or type(self) is not cls
             or type(self.mlp) is not mlp_cls
+            or "forward" in self.mlp.__dict__
+            # GELU may install after this callback. Check its actual function,
+            # since functools.wraps also copies the marker to later wrappers.
+            or getattr(mlp_cls, "forward", None) is not getattr(
+                mlp_cls, mlp_patch._INSTALLED_FORWARD
+            )
             or not _supports(self.mlp, x)
         ):
             return original(

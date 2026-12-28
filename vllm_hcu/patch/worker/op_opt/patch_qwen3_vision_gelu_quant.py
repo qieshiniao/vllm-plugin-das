@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import os
 from types import ModuleType
 
@@ -24,7 +25,42 @@ PATCH_ID = "worker.op_opt.qwen3_vision.gelu_quant"
 TARGETS = (f"{TARGET_MODULE}.Qwen3_VisionMLP.forward",)
 _MARKER = "_vllm_hcu_vision_gelu_quant_applied"
 _WRAPPER = "_vllm_hcu_vision_gelu_quant_wrapper"
+_INSTALLED_FORWARD = "_vllm_hcu_vision_gelu_quant_forward"
 logger = init_logger("vllm." + __name__)
+
+
+def _record_forwards(mlp_cls):
+    # The first callback to install owns the snapshot. A second callback
+    # must not adopt a wrapper added in between. Keep state local to this MLP.
+    if _INSTALLED_FORWARD in vars(mlp_cls):
+        return
+    from vllm.model_executor.layers.linear import ColumnParallelLinear, RowParallelLinear
+
+    # Compare against the unwrapped functions, but never call them directly.
+    # A pre-existing decorator must keep control of its module.
+    setattr(mlp_cls, _INSTALLED_FORWARD, inspect.unwrap(getattr(mlp_cls, "forward", None)))
+    mlp_cls._vllm_hcu_vision_fc1_forward = inspect.unwrap(ColumnParallelLinear.forward)
+    mlp_cls._vllm_hcu_vision_act_forward = inspect.unwrap(torch.nn.GELU.forward)
+    mlp_cls._vllm_hcu_vision_fc2_forward = inspect.unwrap(RowParallelLinear.forward)
+
+
+def _has_activation_or_fc2_override(mlp):
+    from vllm.model_executor.layers.linear import RowParallelLinear
+
+    # A custom FC2 callable may have no instance dictionary. In that case
+    # we cannot establish that it is safe to bypass the module call.
+    fc2_state = getattr(mlp.linear_fc2, "__dict__", None)
+    return (
+        "forward" in mlp.act_fn.__dict__
+        or fc2_state is None
+        or "forward" in fc2_state
+        or torch.nn.GELU.forward is not getattr(
+            type(mlp), "_vllm_hcu_vision_act_forward", torch.nn.GELU.forward
+        )
+        or RowParallelLinear.forward is not getattr(
+            type(mlp), "_vllm_hcu_vision_fc2_forward", RowParallelLinear.forward
+        )
+    )
 
 
 def _supports_fusion(mlp, x):
@@ -37,7 +73,10 @@ def _supports_fusion(mlp, x):
 
     fc2 = mlp.linear_fc2
     scheme = getattr(fc2, "scheme", None)
-    supports = getattr(scheme, "supports_quanted_inputs", None)
+    scheme_supports = getattr(scheme, "supports_quanted_inputs", None)
+    method_supports = getattr(
+        getattr(fc2, "quant_method", None), "supports_quanted_inputs", None
+    )
     return (
         henvs.custom_quantization_gemm_enabled()
         and (
@@ -49,9 +88,14 @@ def _supports_fusion(mlp, x):
         and isinstance(scheme, CompressedTensorsW8A8Int8)
         and not scheme.is_static_input_scheme
         and scheme.input_symmetric
-        and callable(supports)
-        and supports()
+        and callable(scheme_supports)
+        and scheme_supports()
         and type(fc2) is RowParallelLinear
+        and not _has_activation_or_fc2_override(mlp)
+        # RowParallelLinear otherwise discards the pair and consumes the
+        # pre-GELU projection, which may also be missing its deferred bias.
+        and callable(method_supports)
+        and method_supports()
         and not fc2._forward_hooks
         and not fc2._forward_pre_hooks
         and not mlp.act_fn._forward_hooks
@@ -82,6 +126,10 @@ def _supports_bias_projection(mlp, x):
     method = getattr(fc1, "quant_method", None)
     return (
         type(fc1) is ColumnParallelLinear
+        and "forward" not in fc1.__dict__
+        and ColumnParallelLinear.forward is getattr(
+            type(mlp), "_vllm_hcu_vision_fc1_forward", ColumnParallelLinear.forward
+        )
         and getattr(fc1, "tp_size", None) == 1
         and not getattr(fc1, "return_bias", True)
         and not getattr(fc1, "skip_bias_add", True)
@@ -163,6 +211,9 @@ def apply_to_module(module: ModuleType) -> bool:
         "true",
     )
     if enabled:
+        _record_forwards(cls)
+        enabled = original is getattr(cls, _INSTALLED_FORWARD)
+    if enabled:
         from vllm_hcu.ops.gelu_quant import gelu_quant_int8
     padded_enabled = os.environ.get("VLLM_HCU_VISION_FC2_PADDING", "0").lower() in (
         "1",
@@ -197,7 +248,8 @@ def apply_to_module(module: ModuleType) -> bool:
             output = vision_padded_linear(
                 q, scale, fc2.weight, fc2.weight_scale, fc2.bias
             )
-            logger.info_once("HCU vision FC2 K4352 padding selected from %s", __file__)
+            if not torch.compiler.is_compiling():
+                logger.info_once("HCU vision FC2 K4352 padding selected from %s", __file__)
             if os.environ.get("VLLM_HCU_VISION_FC2_PADDING_AUDIT") == "1":
                 from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 
@@ -205,7 +257,12 @@ def apply_to_module(module: ModuleType) -> bool:
                     projected, gelu_quant_int8(projected, bias)
                 )
                 with gpu_sync_allowed():
-                    if not torch.equal(output, reference):
+                    if not (
+                        output.dtype == reference.dtype == torch.bfloat16
+                        and torch.equal(
+                            output.view(torch.int16), reference.view(torch.int16)
+                        )
+                    ):
                         raise RuntimeError(
                             "Vision FC2 padding changed the native BF16 output"
                         )
@@ -219,15 +276,18 @@ def apply_to_module(module: ModuleType) -> bool:
             if bias is not None
             else gelu_quant_int8(projected)
         )
-        if bias is not None:
-            logger.info_once(
-                "HCU Qwen vision bias+GELU+INT8 fusion selected from %s", __file__
-            )
-        logger.info_once("HCU Qwen vision GELU+INT8 fusion selected from %s", __file__)
+        if not torch.compiler.is_compiling():
+            if bias is not None:
+                logger.info_once(
+                    "HCU Qwen vision bias+GELU+INT8 fusion selected from %s", __file__
+                )
+            logger.info_once("HCU Qwen vision GELU+INT8 fusion selected from %s", __file__)
         return self.linear_fc2._forward_with_hcu_quanted(projected, quanted)
 
     setattr(forward, _WRAPPER, True)
     setattr(cls, "_vllm_hcu_original_vision_mlp_forward", original)
+    if enabled:
+        setattr(cls, _INSTALLED_FORWARD, forward)
     setattr(cls, "forward", forward)
     setattr(cls, _MARKER, True)
     return True
